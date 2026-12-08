@@ -742,6 +742,44 @@ async def cmd_offer(update: Update, context: ContextTypes.DEFAULT_TYPE):
     await msg.reply_text(f"✅ Повідомлення з кнопкою опубліковано у гілку {thread_id} групи {chat_id}.")
 
 
+async def cmd_postoffers(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    msg = update.effective_message
+    chat = update.effective_chat
+    if chat.type != "private" or not msg.from_user:
+        return
+    user_id = msg.from_user.id
+    admin_id = get_admin()
+    if admin_id and user_id != admin_id:
+        await msg.reply_text("❌ Немає доступу.")
+        return
+    args = context.args or []
+    created = []
+    i = 0
+    n = len(args)
+    while i + 1 < n:
+        try:
+            cid = int(args[i])
+            tid = int(args[i + 1])
+        except (ValueError, IndexError):
+            break
+        if not THREAD_TO_CATEGORY.get(tid):
+            i += 2
+            continue
+        sent = await context.bot.send_message(
+            chat_id=cid,
+            text="🤖 Хочете продати товар?",
+            reply_markup=InlineKeyboardMarkup([
+                [InlineKeyboardButton("➕ Створити оголошення", url=f"https://t.me/{BOT_USERNAME}?start={cid}_{tid}")],
+                [InlineKeyboardButton("🗑 Видалити оголошення", callback_data="del")],
+            ]),
+            message_thread_id=tid,
+        )
+        context.user_data.setdefault("_posted_offers", []).append((cid, tid))
+        created.append(tid)
+        i += 2
+    await msg.reply_text(f"✅ Кнопки опубліковано в гілках: {', '.join(str(t) for t in created) if created else '(нічого не знайдено)'}.")
+
+
 async def on_new_members(update: Update, context: ContextTypes.DEFAULT_TYPE):
     msg = update.effective_message
     chat = update.effective_chat
@@ -1301,6 +1339,7 @@ def main():
     app.add_handler(CommandHandler("set_admin", cmd_set_admin))
     app.add_handler(CommandHandler("stat", cmd_stat))
     app.add_handler(CommandHandler("offer", cmd_offer))
+    app.add_handler(CommandHandler("postoffers", cmd_postoffers))
     app.add_handler(CallbackQueryHandler(callbacks))
     app.add_handler(MessageHandler(filters.StatusUpdate.NEW_CHAT_MEMBERS, on_new_members))
     app.add_handler(MessageHandler(filters.ChatType.PRIVATE & filters.PHOTO, priv_photo))
