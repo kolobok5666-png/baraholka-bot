@@ -832,6 +832,39 @@ async def cmd_postoffers(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await msg.reply_text("✅ Кнопки вже опубліковано для всіх вказаних цілей.")
 
 
+async def cmd_postall(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    msg = update.effective_message
+    chat = update.effective_chat
+    if chat.type != "private" or not msg.from_user:
+        return
+    user_id = msg.from_user.id
+    admin_id = get_admin()
+    if admin_id and user_id != admin_id:
+        await msg.reply_text("\u274C \u041d\u0435\u043c\u0430 \u0434\u043e\u0441\u0442\u0443\u043f\u0443.")
+        return
+    args = context.args or []
+    if len(args) != 1 or not str(args[0]).lstrip("-").isdigit():
+        await msg.reply_text("\u0412\u0438\u043a\u043e\u0440\u0443\u0432\u0430\u043d\u043d\u044f: /postall <chat_id>\n\u041f\u0440\u0438\u043a\u043b\u0430\u0430\u043d\u043d\u044f: /postall -1001234567890")
+        return
+    chat_id = int(args[0])
+    created = []
+    for tid, cat in sorted(THREAD_TO_CATEGORY.items()):
+        if (chat_id, tid) in POSTED_OFFER_KEYS:
+            continue
+        await context.bot.send_message(
+            chat_id=chat_id,
+            text="\U0001F916 \u0425\u043e\u0447\u043e\u0442\u0435 \u043f\u0440\u043e\u0434\u0430\u0442\u0438 \u0442\u043e\u0432\u0430\u0440?",
+            reply_markup=InlineKeyboardMarkup([
+                [InlineKeyboardButton("\u2795 \u0421\u0442\u0432\u043e\u0440\u0438\u0442\u0438 \u043e\u0433\u043e\u043b\u043e\u0436\u0435\u043d\u044f", url=f"https://t.me/{BOT_USERNAME}?start={chat_id}_{tid}")],
+                [InlineKeyboardButton("\U0001F5D1 \u0412\u0438\u0434\u0430\u043b\u0438\u0442\u044c \u043e\u0433\u043e\u043b\u043e\u0436\u0435\u043d\u044f", callback_data="del")],
+            ]),
+            message_thread_id=tid,
+        )
+        register_posted_offer(chat_id, tid)
+        created.append(tid)
+    await msg.reply_text("\u2705 \u041a\u043d\u043e\u043f\u043a\u0438 \u043e\u043f\u0443\u0431\u043b\u0438\u043a\u043e\u0432\u0430\u043d\u043e: " + ", ".join(str(t) for t in created) + ".")
+
+
 async def on_new_members(update: Update, context: ContextTypes.DEFAULT_TYPE):
     msg = update.effective_message
     chat = update.effective_chat
@@ -1393,6 +1426,7 @@ def main():
     app.add_handler(CommandHandler("stat", cmd_stat))
     app.add_handler(CommandHandler("offer", cmd_offer))
     app.add_handler(CommandHandler("postoffers", cmd_postoffers))
+    app.add_handler(CommandHandler("postall", cmd_postall))
     app.add_handler(CallbackQueryHandler(callbacks))
     app.add_handler(MessageHandler(filters.StatusUpdate.NEW_CHAT_MEMBERS, on_new_members))
     app.add_handler(MessageHandler(filters.ChatType.PRIVATE & filters.PHOTO, priv_photo))
