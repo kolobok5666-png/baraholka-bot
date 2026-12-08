@@ -752,31 +752,31 @@ async def cmd_postoffers(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if admin_id and user_id != admin_id:
         await msg.reply_text("❌ Немає доступу.")
         return
-    args = context.args or []
+    posted = context.user_data.setdefault("_posted_offers", [])
     created = []
-    i = 0
-    n = len(args)
-    while i + 1 < n:
-        try:
-            cid = int(args[i])
-            tid = int(args[i + 1])
-        except (ValueError, IndexError):
-            break
-        if not THREAD_TO_CATEGORY.get(tid):
-            i += 2
+    chat_map = {}
+    for a in context.user_data.get("ads") or []:
+        tid = a.get("thread_id")
+        cid = a.get("chat_id")
+        if tid is None or cid is None:
             continue
-        sent = await context.bot.send_message(
-            chat_id=cid,
-            text="🤖 Хочете продати товар?",
-            reply_markup=InlineKeyboardMarkup([
-                [InlineKeyboardButton("➕ Створити оголошення", url=f"https://t.me/{BOT_USERNAME}?start={cid}_{tid}")],
-                [InlineKeyboardButton("🗑 Видалити оголошення", callback_data="del")],
-            ]),
-            message_thread_id=tid,
-        )
-        context.user_data.setdefault("_posted_offers", []).append((cid, tid))
-        created.append(tid)
-        i += 2
+        chat_map.setdefault(tid, set()).add(cid)
+    for tid, cat in sorted(THREAD_TO_CATEGORY.items()):
+        for cid in sorted(chat_map.get(tid, set())):
+            key = (cid, tid)
+            if key in posted:
+                continue
+            sent = await context.bot.send_message(
+                chat_id=cid,
+                text="🤖 Хочете продати товар?",
+                reply_markup=InlineKeyboardMarkup([
+                    [InlineKeyboardButton("➕ Створити оголошення", url=f"https://t.me/{BOT_USERNAME}?start={cid}_{tid}")],
+                    [InlineKeyboardButton("�ь Видалити оголошення", callback_data="del")],
+                ]),
+                message_thread_id=tid,
+            )
+            posted.append(key)
+            created.append(tid)
     await msg.reply_text(f"✅ Кнопки опубліковано в гілках: {', '.join(str(t) for t in created) if created else '(нічого не знайдено)'}.")
 
 
