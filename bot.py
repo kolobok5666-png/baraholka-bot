@@ -1001,6 +1001,64 @@ async def cmd_postoffers(update: Update, context: ContextTypes.DEFAULT_TYPE):
     await msg.reply_text("\n".join(lines))
 
 
+
+async def cmd_checkchat(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """Diagnose whether Telegram can resolve the supplied group and the bot's membership."""
+    msg = update.effective_message
+    chat = update.effective_chat
+    if chat.type != "private" or not msg.from_user:
+        return
+
+    args = context.args or []
+    if len(args) != 1 or not str(args[0]).lstrip("-").isdigit():
+        await msg.reply_text(
+            "Використання: /checkchat <chat_id>\\n"
+            "Приклад: /checkchat -1001234567890"
+        )
+        return
+
+    target_chat_id = int(args[0])
+    try:
+        target = await context.bot.get_chat(chat_id=target_chat_id)
+    except Exception as e:
+        logger.exception("CHECKCHAT get_chat failed for chat_id=%s", target_chat_id)
+        await msg.reply_text(
+            "❌ Telegram не зміг знайти групу за цим ID.\\n"
+            f"Помилка: {str(e)[:500]}\\n\\n"
+            "Поки що /postall запускати не потрібно."
+        )
+        return
+
+    lines = [
+        "✅ Telegram знайшов групу",
+        f"Назва: {getattr(target, 'title', None) or '—'}",
+        f"ID, який бачить Telegram: {target.id}",
+        f"Тип: {target.type}",
+        f"Форум із темами: {'так' if getattr(target, 'is_forum', False) else 'ні'}",
+    ]
+
+    try:
+        me = await context.bot.get_me()
+        member = await context.bot.get_chat_member(chat_id=target_chat_id, user_id=me.id)
+        status = getattr(member, "status", "невідомо")
+        lines.append(f"Статус бота в групі: {status}")
+        if status == "administrator":
+            can_pin = getattr(member, "can_pin_messages", None)
+            can_manage = getattr(member, "can_manage_topics", None)
+            lines.append(f"Може закріплювати: {'так' if can_pin else 'ні' if can_pin is False else 'не повернуто'}")
+            lines.append(f"Може керувати темами: {'так' if can_manage else 'ні' if can_manage is False else 'не повернуто'}")
+        elif status == "creator":
+            lines.append("Бот є власником групи.")
+        else:
+            lines.append("⚠️ Бот не є адміністратором цієї групи.")
+    except Exception as e:
+        logger.exception("CHECKCHAT get_chat_member failed for chat_id=%s", target_chat_id)
+        lines.append(f"⚠️ Не вдалося перевірити статус бота: {str(e)[:300]}")
+
+    lines.append("\\nЦя перевірка нічого не публікує в групі.")
+    await msg.reply_text("\\n".join(lines))
+
+
 async def cmd_postall(update: Update, context: ContextTypes.DEFAULT_TYPE):
     """Create one persistent control message in each configured topic, only once."""
     msg = update.effective_message
@@ -1645,6 +1703,7 @@ def main():
     app.add_handler(CommandHandler("stat", cmd_stat))
     app.add_handler(CommandHandler("offer", cmd_offer))
     app.add_handler(CommandHandler("postoffers", cmd_postoffers))
+    app.add_handler(CommandHandler("checkchat", cmd_checkchat))
     app.add_handler(CommandHandler("postall", cmd_postall))
     app.add_handler(CallbackQueryHandler(callbacks))
     app.add_handler(MessageHandler(filters.StatusUpdate.NEW_CHAT_MEMBERS, on_new_members))
