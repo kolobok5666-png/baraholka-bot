@@ -570,6 +570,39 @@ def save_map():
         json.dump(THREAD_TO_CATEGORY, f, ensure_ascii=False, indent=2)
 
 
+POSTED_OFFERS_FILE = os.getenv("POSTED_OFFERS_FILE", "posted_offers.json")
+POSTED_OFFER_KEYS = set()  # (chat_id, thread_id) pairs with live offer button
+
+
+def load_posted_offers():
+    global POSTED_OFFER_KEYS
+    try:
+        with open(POSTED_OFFERS_FILE, "r", encoding="utf-8") as f:
+            data = json.load(f)
+        keys = set()
+        items = data if isinstance(data, list) else []
+        for item in items:
+            try:
+                keys.add((int(item[0]), int(item[1])))
+            except Exception:
+                continue
+        POSTED_OFFER_KEYS = keys
+    except Exception:
+        POSTED_OFFER_KEYS = set()
+
+
+def save_posted_offers():
+    with open(POSTED_OFFERS_FILE, "w", encoding="utf-8") as f:
+        json.dump([list(k) for k in sorted(POSTED_OFFER_KEYS, key=lambda x: (x[0], x[1]))], f, ensure_ascii=False, indent=2)
+
+
+def register_posted_offer(chat_id, thread_id):
+    global POSTED_OFFER_KEYS
+    POSTED_OFFER_KEYS.add((chat_id, thread_id))
+    save_posted_offers()
+
+
+
 ADMIN_ID = int(os.getenv("ADMIN_ID", "0"))
 
 # Файли для статистики та адміна
@@ -720,7 +753,7 @@ async def cmd_offer(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await msg.reply_text("❌ Немає доступу.")
         return
     args = context.args or []
-    if len(args) != 2 or not args[0].isdigit() or not args[1].isdigit():
+    if len(args) != 2 or not str(args[0]).lstrip("-").isdigit() or not str(args[1]).lstrip("-").isdigit():
         await msg.reply_text("Використання: /offer <chat_id> <thread_id>\nПриклад: /offer -1001234567890 27")
         return
     chat_id = int(args[0])
@@ -739,6 +772,7 @@ async def cmd_offer(update: Update, context: ContextTypes.DEFAULT_TYPE):
     )
     context.user_data["_button_msg_id"] = sent.message_id
     context.user_data["_button_chat_id"] = chat_id
+    register_posted_offer(chat_id, thread_id)
     await msg.reply_text(f"✅ Повідомлення з кнопкою опубліковано у гілку {thread_id} групи {chat_id}.")
 
 
@@ -752,32 +786,50 @@ async def cmd_postoffers(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if admin_id and user_id != admin_id:
         await msg.reply_text("❌ Немає доступу.")
         return
-    posted = context.user_data.setdefault("_posted_offers", [])
-    created = []
-    chat_map = {}
-    for a in context.user_data.get("ads") or []:
-        tid = a.get("thread_id")
-        cid = a.get("chat_id")
-        if tid is None or cid is None:
-            continue
-        chat_map.setdefault(tid, set()).add(cid)
-    for tid, cat in sorted(THREAD_TO_CATEGORY.items()):
-        for cid in sorted(chat_map.get(tid, set())):
-            key = (cid, tid)
-            if key in posted:
+    args = context.args or []
+    pairs = set()
+    i = 0
+    while i + 1 < len(args):
+        if str(args[i]).lstrip("-").isdigit() and str(args[i + 1]).lstrip("-").isdigit():
+            pairs.add((int(args[i]), int(args[i + 1])))
+            i += 2
+        else:
+            i += 1
+    had_pairs = bool(pairs)
+    if not had_pairs:
+        pairs = set(POSTED_OFFER_KEYS)
+        for a in context.user_data.get("ads") or []:
+            cid = a.get("chat_id")
+            tid = a.get("thread_id")
+            if cid is None or tid is None:
                 continue
-            sent = await context.bot.send_message(
-                chat_id=cid,
-                text="🤖 Хочете продати товар?",
-                reply_markup=InlineKeyboardMarkup([
-                    [InlineKeyboardButton("➕ Створити оголошення", url=f"https://t.me/{BOT_USERNAME}?start={cid}_{tid}")],
-                    [InlineKeyboardButton("�ь Видалити оголошення", callback_data="del")],
-                ]),
-                message_thread_id=tid,
-            )
-            posted.append(key)
-            created.append(tid)
-    await msg.reply_text(f"✅ Кнопки опубліковано в гілках: {', '.join(str(t) for t in created) if created else '(нічого не знайдено)'}.")
+            pairs.add((cid, tid))
+    created = []
+    targets = sorted(
+        [(cid, tid) for (cid, tid) in pairs if THREAD_TO_CATEGORY.get(tid)],
+        key=lambda p: (p[0], p[1]),
+    )
+    for cid, tid in targets:
+        if (cid, tid) in POSTED_OFFER_KEYS:
+            continue
+        await context.bot.send_message(
+            chat_id=cid,
+            text="🤖 Хочете продати товар?",
+            reply_markup=InlineKeyboardMarkup([
+                [InlineKeyboardButton("➕ Створити оголошення", url=f"https://t.me/{BOT_USERNAME}?start={cid}_{tid}")],
+                [InlineKeyboardButton("🗑 Видалити оголошення", callback_data="del")],
+            ]),
+            message_thread_id=tid,
+        )
+        register_posted_offer(cid, tid)
+        created.append(f"{cid}/{tid}")
+    if not had_pairs:
+        await msg.reply_text("❌ Нічого не знайдено: не мається жодної цільової гілки. Приклад: /postoffers -1001234567890 27")
+        return
+    if created:
+        await msg.reply_text("✅ Кнопки опубліковано: " + ", ".join(created) + ".")
+    else:
+        await msg.reply_text("✅ Кнопки вже опубліковано для всіх вказаних цілей.")
 
 
 async def on_new_members(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -819,7 +871,7 @@ async def cmd_map(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await msg.reply_text("❌ Немає доступу.")
         return
     parts = (context.args or [])
-    if len(parts) == 2 and parts[0].isdigit() and parts[1] in CATEGORY_LABELS:
+    if len(parts) == 2 and str(parts[0]).lstrip("-").isdigit() and parts[1] in CATEGORY_LABELS:
         THREAD_TO_CATEGORY[int(parts[0])] = parts[1]
         save_map()
         await msg.reply_text(
@@ -1327,6 +1379,7 @@ def main():
     async def on_startup(app):
         global BOT_USERNAME, BOT_USER_ID
         load_map()
+        load_posted_offers()
         me = await app.bot.get_me()
         BOT_USERNAME = me.username
         BOT_USER_ID = me.id
