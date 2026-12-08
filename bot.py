@@ -3,7 +3,6 @@ import re
 import json
 import asyncio
 import logging
-import uuid
 from datetime import datetime, timedelta
 from dotenv import load_dotenv
 from telegram import Update, InlineKeyboardButton, InlineKeyboardMarkup, InputMediaPhoto
@@ -352,6 +351,7 @@ def action_buttons():
             InlineKeyboardButton("❌ Скасувати", callback_data="cancel"),
         ],
         [InlineKeyboardButton("✏️ Редагувати", callback_data="edit_menu")],
+        [InlineKeyboardButton("🗑 Видалити оголошення", callback_data="del")],
     ])
 
 
@@ -504,10 +504,6 @@ async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE):
     user = msg.from_user
     args = context.args or []
 
-    if args and args[0].lower() == "myads":
-        await show_my_ads(msg, user.id)
-        return
-
     if args:
         raw = args[0]
         parts = raw.split("_")
@@ -572,188 +568,6 @@ def load_map():
 def save_map():
     with open(MAP_FILE, "w", encoding="utf-8") as f:
         json.dump(THREAD_TO_CATEGORY, f, ensure_ascii=False, indent=2)
-
-
-POSTED_OFFERS_FILE = os.getenv("POSTED_OFFERS_FILE", "posted_offers.json")
-POSTED_OFFER_KEYS = set()  # (chat_id, thread_id) — topics with an existing control message
-POSTED_OFFER_MESSAGES = {}  # (chat_id, thread_id): message_id
-
-
-def load_posted_offers():
-    """Load posted control messages; supports the old [[chat_id, thread_id], ...] format."""
-    global POSTED_OFFER_KEYS, POSTED_OFFER_MESSAGES
-    POSTED_OFFER_KEYS = set()
-    POSTED_OFFER_MESSAGES = {}
-    try:
-        with open(POSTED_OFFERS_FILE, "r", encoding="utf-8") as f:
-            data = json.load(f)
-
-        # New format: {"version": 2, "items": [{chat_id, thread_id, message_id}, ...]}
-        if isinstance(data, dict):
-            items = data.get("items", [])
-            for item in items:
-                try:
-                    key = (int(item["chat_id"]), int(item["thread_id"]))
-                    POSTED_OFFER_KEYS.add(key)
-                    if item.get("message_id") is not None:
-                        POSTED_OFFER_MESSAGES[key] = int(item["message_id"])
-                except (KeyError, TypeError, ValueError):
-                    continue
-        # Legacy format: [[chat_id, thread_id], ...]. Keep these keys so deployment
-        # does not repost messages that may already exist in Telegram.
-        elif isinstance(data, list):
-            for item in data:
-                try:
-                    POSTED_OFFER_KEYS.add((int(item[0]), int(item[1])))
-                except (IndexError, TypeError, ValueError):
-                    continue
-        logger.info("Loaded %d topic control-message records", len(POSTED_OFFER_KEYS))
-    except FileNotFoundError:
-        logger.info("No posted-offers file yet; it will be created when buttons are posted")
-    except Exception as e:
-        logger.exception("Could not load posted offers: %s", e)
-
-
-def save_posted_offers():
-    directory = os.path.dirname(POSTED_OFFERS_FILE)
-    if directory:
-        os.makedirs(directory, exist_ok=True)
-    payload = {
-        "version": 2,
-        "items": [
-            {
-                "chat_id": chat_id,
-                "thread_id": thread_id,
-                "message_id": POSTED_OFFER_MESSAGES.get((chat_id, thread_id)),
-            }
-            for chat_id, thread_id in sorted(POSTED_OFFER_KEYS)
-        ],
-    }
-    tmp = POSTED_OFFERS_FILE + ".tmp"
-    with open(tmp, "w", encoding="utf-8") as f:
-        json.dump(payload, f, ensure_ascii=False, indent=2)
-    os.replace(tmp, POSTED_OFFERS_FILE)
-
-
-def register_posted_offer(chat_id, thread_id, message_id=None):
-    key = (int(chat_id), int(thread_id))
-    POSTED_OFFER_KEYS.add(key)
-    if message_id is not None:
-        POSTED_OFFER_MESSAGES[key] = int(message_id)
-    save_posted_offers()
-
-
-async def ensure_topic_control_message(bot, chat_id, thread_id):
-    """Create the buttons once per topic. Repeated calls never create duplicates."""
-    key = (int(chat_id), int(thread_id))
-    if key in POSTED_OFFER_KEYS:
-        return "exists", POSTED_OFFER_MESSAGES.get(key), None
-
-    sent = await bot.send_message(
-        chat_id=chat_id,
-        message_thread_id=thread_id,
-        text=(
-            "🤖 <b>Барахолка України</b>\n\n"
-            "Створити оголошення або керувати своїми? Оберіть дію нижче."
-        ),
-        parse_mode="HTML",
-        reply_markup=InlineKeyboardMarkup([
-            [InlineKeyboardButton(
-                "➕ Створити оголошення",
-                url=f"https://t.me/{BOT_USERNAME}?start={chat_id}_{thread_id}",
-            )],
-            [InlineKeyboardButton(
-                "📋 Мої оголошення",
-                url=f"https://t.me/{BOT_USERNAME}?start=myads",
-            )],
-        ]),
-    )
-
-    # The message is sent into the topic. Telegram pins that message in the forum;
-    # pinning can fail if the bot lacks can_pin_messages, but the message remains usable.
-    pin_error = None
-    try:
-        await bot.pin_chat_message(
-            chat_id=chat_id,
-            message_id=sent.message_id,
-            disable_notification=True,
-        )
-    except Exception as e:
-        pin_error = str(e)
-        logger.warning(
-            "Control message sent but could not be pinned chat=%s thread=%s: %s",
-            chat_id, thread_id, e,
-        )
-
-    # Save only after Telegram confirms message creation. Store message_id so the
-    # deployment has an auditable reference and never blindly republishes on restart.
-    register_posted_offer(chat_id, thread_id, sent.message_id)
-    return "created", sent.message_id, pin_error
-
-
-# Постійне сховище оголошень продавців (потрібен persistent disk на Render).
-ADS_FILE = os.getenv("ADS_FILE", "ads.json")
-ADS_DB = {}
-
-
-def load_ads_db():
-    global ADS_DB
-    try:
-        with open(ADS_FILE, "r", encoding="utf-8") as f:
-            raw = json.load(f)
-        ADS_DB = raw if isinstance(raw, dict) else {}
-    except FileNotFoundError:
-        ADS_DB = {}
-    except Exception as e:
-        logger.exception("Could not load ads database: %s", e)
-        ADS_DB = {}
-
-
-def save_ads_db():
-    tmp = ADS_FILE + ".tmp"
-    with open(tmp, "w", encoding="utf-8") as f:
-        json.dump(ADS_DB, f, ensure_ascii=False, indent=2)
-    os.replace(tmp, ADS_FILE)
-
-
-def get_user_ads(user_id):
-    return ADS_DB.setdefault(str(user_id), [])
-
-
-def build_my_ads_keyboard(ads):
-    rows = []
-    for ad in ads:
-        status = ad.get("status", "available")
-        marker = {"available": "🟢", "reserve": "🟡", "sold": "🔴"}.get(status, "🟢")
-        title = (ad.get("title") or "Оголошення")[:45]
-        rows.append([InlineKeyboardButton(f"{marker} {title}", callback_data=f"myad:{ad['id']}")])
-    return InlineKeyboardMarkup(rows)
-
-
-def ad_status_suffix(status):
-    return {
-        "available": "\n\n🟢 <b>В НАЯВНОСТІ</b>",
-        "reserve": "\n\n🟡 <b>РЕЗЕРВ</b>",
-        "sold": "\n\n🔴 <b>ПРОДАНО</b>",
-    }.get(status, "")
-
-
-def ad_render_text(ad):
-    # Прибрати старий статус, якщо він уже був доданий, і вставити актуальний.
-    base = re.sub(r"\n\n[🟢🟡🔴] <b>(В НАЯВНОСТІ|РЕЗЕРВ|ПРОДАНО)</b>$", "", ad.get("post_text", ""))
-    return base + ad_status_suffix(ad.get("status", "available"))
-
-
-async def show_my_ads(message, user_id):
-    ads = get_user_ads(user_id)
-    if not ads:
-        await message.reply_text("📭 У вас поки немає опублікованих оголошень.")
-        return
-    await message.reply_text(
-        "📋 <b>Мої оголошення</b>\nОберіть оголошення, щоб змінити статус або видалити його:",
-        reply_markup=build_my_ads_keyboard(ads),
-        parse_mode="HTML",
-    )
 
 
 ADMIN_ID = int(os.getenv("ADMIN_ID", "0"))
@@ -900,226 +714,32 @@ async def cmd_offer(update: Update, context: ContextTypes.DEFAULT_TYPE):
     chat = update.effective_chat
     if chat.type != "private" or not msg.from_user:
         return
+    user_id = msg.from_user.id
     admin_id = get_admin()
-    if admin_id and msg.from_user.id != admin_id:
+    if admin_id and user_id != admin_id:
         await msg.reply_text("❌ Немає доступу.")
         return
     args = context.args or []
-    if len(args) != 2 or not str(args[0]).lstrip("-").isdigit() or not str(args[1]).isdigit():
-        await msg.reply_text(
-            "Використання: /offer <chat_id> <thread_id>\n"
-            "Приклад: /offer -1001234567890 27"
-        )
+    if len(args) != 2 or not args[0].isdigit() or not args[1].isdigit():
+        await msg.reply_text("Використання: /offer <chat_id> <thread_id>\nПриклад: /offer -1001234567890 27")
         return
-    chat_id, thread_id = int(args[0]), int(args[1])
-    if thread_id not in THREAD_TO_CATEGORY:
-        await msg.reply_text("❌ Ця гілка відсутня в мапі THREAD_TO_CATEGORY.")
-        return
-    try:
-        status, message_id, pin_error = await ensure_topic_control_message(
-            context.bot, chat_id, thread_id
-        )
-        if status == "exists":
-            await msg.reply_text(
-                f"ℹ️ Для цієї гілки вже є запис про постійні кнопки. "
-                f"Нове повідомлення не створював. ID повідомлення: {message_id or 'не збережений у старому форматі'}"
-            )
-        elif pin_error:
-            await msg.reply_text(
-                f"✅ Повідомлення з кнопками створено (ID {message_id}), але закріпити його не вдалося. "
-                "Перевірте право бота «Закріплювати повідомлення»."
-            )
-        else:
-            await msg.reply_text(
-                f"✅ Одне постійне повідомлення з кнопками створено й закріплено в гілці {thread_id}."
-            )
-    except Exception as e:
-        logger.exception("Could not create topic control message")
-        await msg.reply_text(f"⚠️ Не вдалося створити кнопки: {e}")
-
-
-async def cmd_postoffers(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    msg = update.effective_message
-    chat = update.effective_chat
-    if chat.type != "private" or not msg.from_user:
-        return
-    admin_id = get_admin()
-    if admin_id and msg.from_user.id != admin_id:
-        await msg.reply_text("❌ Немає доступу.")
-        return
-
-    args = context.args or []
-    pairs = set()
-    i = 0
-    while i + 1 < len(args):
-        if str(args[i]).lstrip("-").isdigit() and str(args[i + 1]).isdigit():
-            pairs.add((int(args[i]), int(args[i + 1])))
-            i += 2
-        else:
-            i += 1
-
-    if not pairs:
-        await msg.reply_text(
-            "Вкажіть пари chat_id та thread_id.\n"
-            "Приклад: /postoffers -1001234567890 27 -1001234567890 25\n"
-            "Для всіх налаштованих гілок використайте /postall <chat_id>."
-        )
-        return
-
-    created, existing, errors, unpinned = [], [], [], []
-    for cid, tid in sorted(pairs):
-        if tid not in THREAD_TO_CATEGORY:
-            errors.append(f"{tid}: немає в мапі гілок")
-            continue
-        try:
-            status, message_id, pin_error = await ensure_topic_control_message(
-                context.bot, cid, tid
-            )
-            if status == "created":
-                created.append(f"{cid}/{tid}")
-                if pin_error:
-                    unpinned.append(f"{cid}/{tid}")
-            else:
-                existing.append(f"{cid}/{tid}")
-        except Exception as e:
-            errors.append(f"{cid}/{tid}: {str(e)[:160]}")
-            logger.exception("Could not create topic control message chat=%s thread=%s", cid, tid)
-
-    lines = ["📋 Результат перевірки кнопок"]
-    lines.append(f"✅ Створено: {len(created)}")
-    lines.append(f"♻️ Уже існують за журналом: {len(existing)} (дублікатів не створював)")
-    lines.append(f"📌 Не вдалося закріпити: {len(unpinned)}")
-    lines.append(f"⚠️ Помилок: {len(errors)}")
-    if created:
-        lines.append("\nНові повідомлення: " + ", ".join(created))
-    if existing:
-        lines.append("\nПропущено як уже опубліковані: " + ", ".join(existing))
-    if unpinned:
-        lines.append("\nПотрібно вручну закріпити або надати боту право: " + ", ".join(unpinned))
-    if errors:
-        lines.append("\nПомилки:\n" + "\n".join(errors))
-    await msg.reply_text("\n".join(lines))
-
-
-
-async def cmd_checkchat(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    """Diagnose whether Telegram can resolve the supplied group and the bot's membership."""
-    msg = update.effective_message
-    chat = update.effective_chat
-    if chat.type != "private" or not msg.from_user:
-        return
-
-    args = context.args or []
-    if len(args) != 1 or not str(args[0]).lstrip("-").isdigit():
-        await msg.reply_text(
-            "Використання: /checkchat <chat_id>\\n"
-            "Приклад: /checkchat -1001234567890"
-        )
-        return
-
-    target_chat_id = int(args[0])
-    try:
-        target = await context.bot.get_chat(chat_id=target_chat_id)
-    except Exception as e:
-        logger.exception("CHECKCHAT get_chat failed for chat_id=%s", target_chat_id)
-        await msg.reply_text(
-            "❌ Telegram не зміг знайти групу за цим ID.\\n"
-            f"Помилка: {str(e)[:500]}\\n\\n"
-            "Поки що /postall запускати не потрібно."
-        )
-        return
-
-    lines = [
-        "✅ Telegram знайшов групу",
-        f"Назва: {getattr(target, 'title', None) or '—'}",
-        f"ID, який бачить Telegram: {target.id}",
-        f"Тип: {target.type}",
-        f"Форум із темами: {'так' if getattr(target, 'is_forum', False) else 'ні'}",
-    ]
-
-    try:
-        me = await context.bot.get_me()
-        member = await context.bot.get_chat_member(chat_id=target_chat_id, user_id=me.id)
-        status = getattr(member, "status", "невідомо")
-        lines.append(f"Статус бота в групі: {status}")
-        if status == "administrator":
-            can_pin = getattr(member, "can_pin_messages", None)
-            can_manage = getattr(member, "can_manage_topics", None)
-            lines.append(f"Може закріплювати: {'так' if can_pin else 'ні' if can_pin is False else 'не повернуто'}")
-            lines.append(f"Може керувати темами: {'так' if can_manage else 'ні' if can_manage is False else 'не повернуто'}")
-        elif status == "creator":
-            lines.append("Бот є власником групи.")
-        else:
-            lines.append("⚠️ Бот не є адміністратором цієї групи.")
-    except Exception as e:
-        logger.exception("CHECKCHAT get_chat_member failed for chat_id=%s", target_chat_id)
-        lines.append(f"⚠️ Не вдалося перевірити статус бота: {str(e)[:300]}")
-
-    lines.append("\\nЦя перевірка нічого не публікує в групі.")
-    await msg.reply_text("\\n".join(lines))
-
-
-async def cmd_postall(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    """Create one persistent control message in each configured topic, only once."""
-    msg = update.effective_message
-    chat = update.effective_chat
-    if chat.type != "private" or not msg.from_user:
-        return
-
-    admin_id = get_admin()
-    if admin_id and msg.from_user.id != admin_id:
-        await msg.reply_text("❌ Немає доступу.")
-        return
-
-    args = context.args or []
-    if len(args) != 1 or not str(args[0]).lstrip("-").isdigit():
-        await msg.reply_text(
-            "Використання: /postall <chat_id>\n"
-            "Приклад: /postall -1001234567890\n\n"
-            "Команди force немає навмисно: повторна публікація може створити дублікати."
-        )
-        return
-
     chat_id = int(args[0])
-    if not THREAD_TO_CATEGORY:
-        await msg.reply_text("⚠️ Мапа гілок порожня. Спочатку налаштуйте /map.")
+    thread_id = int(args[1])
+    if not THREAD_TO_CATEGORY.get(thread_id):
+        await msg.reply_text("❌ Гілка не знайдена.")
         return
-
-    created, already, errors, unpinned = [], [], [], []
-    for tid, category in sorted(THREAD_TO_CATEGORY.items()):
-        try:
-            status, message_id, pin_error = await ensure_topic_control_message(
-                context.bot, chat_id, tid
-            )
-            if status == "created":
-                created.append(tid)
-                if pin_error:
-                    unpinned.append(tid)
-                logger.info(
-                    "TOPIC CONTROL CREATED chat=%s thread=%s category=%s message_id=%s",
-                    chat_id, tid, category, message_id,
-                )
-            else:
-                already.append(tid)
-        except Exception as e:
-            errors.append((tid, str(e)))
-            logger.exception("Could not create topic control message chat=%s thread=%s", chat_id, tid)
-
-    lines = ["📋 Перевірка постійних кнопок завершена"]
-    lines.append(f"✅ Створено нових повідомлень: {len(created)}")
-    lines.append(f"♻️ Уже були зареєстровані: {len(already)} — повторно не надсилалися")
-    lines.append(f"📌 Не вдалося закріпити: {len(unpinned)}")
-    lines.append(f"⚠️ Помилок: {len(errors)}")
-    if created:
-        lines.append("\nНові повідомлення в гілках: " + ", ".join(map(str, created)))
-    if already:
-        lines.append("\nБез повторної публікації: " + ", ".join(map(str, already)))
-    if unpinned:
-        lines.append("\nПовідомлення створені, але не закріплені. Перевірте право can_pin_messages у бота.")
-    if errors:
-        lines.append("\nПомилки:\n" + "\n".join(f"• Гілка {tid}: {error[:180]}" for tid, error in errors))
-    lines.append("\nПовторний запуск цієї команди не створюватиме дублікати.")
-    await msg.reply_text("\n".join(lines))
+    sent = await context.bot.send_message(
+        chat_id=chat_id,
+        text="🤖 Хочете продати товар?",
+        reply_markup=InlineKeyboardMarkup([
+            [InlineKeyboardButton("➕ Створити оголошення", url=f"https://t.me/{BOT_USERNAME}?start={chat_id}_{thread_id}")],
+            [InlineKeyboardButton("🗑 Видалити оголошення", callback_data="del")],
+        ]),
+        message_thread_id=thread_id,
+    )
+    context.user_data["_button_msg_id"] = sent.message_id
+    context.user_data["_button_chat_id"] = chat_id
+    await msg.reply_text(f"✅ Повідомлення з кнопкою опубліковано у гілку {thread_id} групи {chat_id}.")
 
 
 async def on_new_members(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -1161,7 +781,7 @@ async def cmd_map(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await msg.reply_text("❌ Немає доступу.")
         return
     parts = (context.args or [])
-    if len(parts) == 2 and str(parts[0]).lstrip("-").isdigit() and parts[1] in CATEGORY_LABELS:
+    if len(parts) == 2 and parts[0].isdigit() and parts[1] in CATEGORY_LABELS:
         THREAD_TO_CATEGORY[int(parts[0])] = parts[1]
         save_map()
         await msg.reply_text(
@@ -1466,7 +1086,7 @@ async def callbacks(update: Update, context: ContextTypes.DEFAULT_TYPE):
         post_text = build_post(state["data"], category)
         photos = state.get("photos", [])
 
-        ads_list = get_user_ads(uid)
+        ads_list = context.user_data.get("ads") or []
         published_now = 0
         now_dt = datetime.now()
         for a in ads_list:
@@ -1486,7 +1106,6 @@ async def callbacks(update: Update, context: ContextTypes.DEFAULT_TYPE):
             return
 
         try:
-            sent_ids = []
             if photos:
                 if len(photos) == 1:
                     sent_msg = await context.bot.send_photo(
@@ -1505,7 +1124,6 @@ async def callbacks(update: Update, context: ContextTypes.DEFAULT_TYPE):
                         media=media,
                         message_thread_id=thread_id,
                     )
-                    sent_ids = [m.message_id for m in resp]
                     sent_msg = resp[0] if isinstance(resp, (tuple, list)) and len(resp) > 0 else None
             else:
                 sent_msg = await context.bot.send_message(
@@ -1515,29 +1133,19 @@ async def callbacks(update: Update, context: ContextTypes.DEFAULT_TYPE):
                     message_thread_id=thread_id,
                 )
             sent_id = sent_msg.message_id if sent_msg else None
-            if not sent_ids and sent_id:
-                sent_ids = [sent_id]
         except Exception as e:
             logger.error("PUBLISH ERROR: %s", e)
             await q.edit_message_text(f"⚠️ Помилка публікації: {e}")
             return
 
-        ad_record = {
-            "id": uuid.uuid4().hex[:12],
-            "user_id": uid,
-            "title": state["data"].get("title") or "Оголошення",
+        context.user_data.setdefault("ads", []).append({
             "chat_id": chat_id,
             "thread_id": thread_id,
             "message_id": sent_id,
-            "message_ids": sent_ids,
             "post_text": post_text,
             "ts": datetime.now().isoformat(timespec="seconds"),
             "category": category,
-            "status": "available",
-            "has_photo": bool(photos),
-        }
-        get_user_ads(uid).append(ad_record)
-        save_ads_db()
+        })
 
         user_msg_id = state.get("_user_msg_id")
         if user_msg_id:
@@ -1550,23 +1158,10 @@ async def callbacks(update: Update, context: ContextTypes.DEFAULT_TYPE):
             except Exception as e:
                 logger.warning("AD USER MSG DELETE ERROR: %s", e)
 
-        try:
-            rendered = ad_render_text(ad_record)
-            if photos:
-                await context.bot.edit_message_caption(
-                    chat_id=chat_id, message_id=sent_id, caption=rendered, parse_mode="HTML"
-                )
-            else:
-                await context.bot.edit_message_text(
-                    chat_id=chat_id, message_id=sent_id, text=rendered, parse_mode="HTML"
-                )
-        except Exception as status_error:
-            logger.warning("Could not add initial ad status: %s", status_error)
-
         await q.edit_message_text(
             "✅ Оголошення опубліковано!",
             reply_markup=InlineKeyboardMarkup([
-                [InlineKeyboardButton("📋 Мої оголошення", callback_data="my_ads")],
+                [InlineKeyboardButton("🗑 Видалити оголошення", callback_data="del")],
             ]),
         )
 
@@ -1578,6 +1173,14 @@ async def callbacks(update: Update, context: ContextTypes.DEFAULT_TYPE):
             category,
         )
 
+        button_msg_id = state.get("_button_msg_id")
+        button_chat_id = state.get("_button_chat_id")
+        if button_msg_id and button_chat_id:
+            try:
+                await context.bot.delete_message(chat_id=button_chat_id, message_id=button_msg_id)
+            except Exception as e:
+                logger.warning("Could not delete button message: %s", e)
+
         set_user_state(context, {"phase": "idle", "data": {}, "photos": []})
         logger.info("PUBLISHED: user=%s → chat=%s thread=%s", uid, chat_id, thread_id)
         return
@@ -1587,99 +1190,97 @@ async def callbacks(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await q.edit_message_text("❌ Скасовано.")
         return
 
-    if data == "my_ads":
-        await show_my_ads(q.message, uid)
+    if data == "del":
+        ads = context.user_data.get("ads") or []
+        if not ads:
+            await q.edit_message_text("🗑 У вас поки немає опублікованих оголошень.")
+            return
+        await q.edit_message_text(
+            "🗑 <b>Оберіть оголошення для видалення</b>",
+            reply_markup=build_del_kb(ads),
+            parse_mode="HTML",
+        )
         return
 
-    if data.startswith("myad:"):
-        ad_id = data.split(":", 1)[1]
-        ad = next((a for a in get_user_ads(uid) if a.get("id") == ad_id), None)
-        if not ad:
+    if data.startswith("del_pick:"):
+        try:
+            idx = int(data.split(":", 1)[1])
+        except Exception:
+            await q.edit_message_text("❌ Помилка.")
+            return
+        ads = context.user_data.get("ads") or []
+        if idx < 0 or idx >= len(ads):
             await q.edit_message_text("❌ Оголошення не знайдено.")
             return
-        status_label = {"available": "🟢 В НАЯВНОСТІ", "reserve": "🟡 РЕЗЕРВ", "sold": "🔴 ПРОДАНО"}.get(ad.get("status"), "🟢 В НАЯВНОСТІ")
+        context.user_data["del_state"] = {"ads": ads, "idx": idx}
+        ad = ads[idx]
         await q.edit_message_text(
-            f"📦 <b>{ad.get('title') or 'Оголошення'}</b>\nПоточний статус: {status_label}\n\nОберіть дію:",
+            f"🗑 <b>Видалити це оголошення?</b>\n\n{ad.get('title') or 'Оголошення'}",
             reply_markup=InlineKeyboardMarkup([
-                [InlineKeyboardButton("🟢 В наявності", callback_data=f"myad_status:{ad_id}:available")],
-                [InlineKeyboardButton("🟡 Резерв", callback_data=f"myad_status:{ad_id}:reserve")],
-                [InlineKeyboardButton("🔴 Продано", callback_data=f"myad_status:{ad_id}:sold")],
-                [InlineKeyboardButton("🗑 Видалити", callback_data=f"myad_delete:{ad_id}")],
-                [InlineKeyboardButton("🔙 До моїх оголошень", callback_data="my_ads")],
+                [InlineKeyboardButton("✅ Так", callback_data="del_yes")],
+                [InlineKeyboardButton("❌ Ні", callback_data="del_no")],
             ]),
             parse_mode="HTML",
         )
         return
 
-    if data.startswith("myad_status:"):
-        try:
-            _, ad_id, new_status = data.split(":", 2)
-        except ValueError:
-            await q.edit_message_text("❌ Некоректна команда.")
-            return
-        if new_status not in ("available", "reserve", "sold"):
-            await q.edit_message_text("❌ Невідомий статус.")
-            return
-        ad = next((a for a in get_user_ads(uid) if a.get("id") == ad_id), None)
+    if data == "del_yes" or data.startswith("del_yes:"):
+        st = context.user_data.get("del_state") or {}
+        ads = st.get("ads") or context.user_data.get("ads") or []
+        idx = st.get("idx")
+        ad = None
+        if isinstance(idx, int) and 0 <= idx < len(ads):
+            ad = ads[idx]
         if not ad:
+            context.user_data.pop("del_state", None)
             await q.edit_message_text("❌ Оголошення не знайдено.")
             return
-        old_status = ad.get("status", "available")
-        ad["status"] = new_status
+        deleted_ok = True
         try:
-            rendered = ad_render_text(ad)
-            if ad.get("has_photo"):
-                await context.bot.edit_message_caption(chat_id=ad["chat_id"], message_id=ad["message_id"], caption=rendered, parse_mode="HTML")
-            else:
-                await context.bot.edit_message_text(chat_id=ad["chat_id"], message_id=ad["message_id"], text=rendered, parse_mode="HTML")
-            save_ads_db()
-            await q.edit_message_text("✅ Статус оголошення оновлено в групі.", reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("🔙 До моїх оголошень", callback_data="my_ads")]]))
+            await context.bot.delete_message(
+                chat_id=ad.get("chat_id"),
+                message_id=ad.get("message_id"),
+                message_thread_id=ad.get("thread_id"),
+            )
+            logger.info("AD DELETED: user=%s chat=%s thread=%s msg=%s",
+                        q.from_user.id, ad.get("chat_id"), ad.get("thread_id"), ad.get("message_id"))
         except Exception as e:
-            ad["status"] = old_status
-            save_ads_db()
-            logger.exception("Could not update ad status: %s", e)
-            await q.edit_message_text("⚠️ Не вдалося змінити статус. Перевірте, чи оголошення ще існує та чи бот має право редагувати його.")
+            deleted_ok = False
+            logger.warning("AD DELETE ERROR: %s", e)
+        if deleted_ok:
+            user_ads = context.user_data.get("ads") or []
+            context.user_data["ads"] = [
+                a for a in user_ads
+                if not (a.get("chat_id") == ad.get("chat_id")
+                        and a.get("thread_id") == ad.get("thread_id")
+                        and a.get("message_id") == ad.get("message_id"))
+            ]
+        context.user_data.pop("del_state", None)
+        new_ads = context.user_data.get("ads") or []
+        if new_ads:
+            await q.edit_message_text(
+                "🗑 <b>Оберіть оголошення для видалення</b>",
+                reply_markup=build_del_kb(new_ads),
+                parse_mode="HTML",
+            )
+        elif deleted_ok:
+            await q.edit_message_text("✅ Оголошення видалено!")
+        else:
+            await q.edit_message_text("⚠️ Не вдалося видалити оголошення.")
         return
 
-    if data.startswith("myad_delete:"):
-        ad_id = data.split(":", 1)[1]
-        ad = next((a for a in get_user_ads(uid) if a.get("id") == ad_id), None)
-        if not ad:
-            await q.edit_message_text("❌ Оголошення не знайдено.")
-            return
-        context.user_data["pending_ad_delete"] = ad_id
-        await q.edit_message_text(
-            f"🗑 Видалити оголошення «{ad.get('title') or 'Оголошення'}»?",
-            reply_markup=InlineKeyboardMarkup([
-                [InlineKeyboardButton("✅ Так, видалити", callback_data=f"myad_delete_yes:{ad_id}")],
-                [InlineKeyboardButton("❌ Ні", callback_data=f"myad:{ad_id}")],
-            ]),
-        )
+    if data == "del_no" or data.startswith("del_no:"):
+        context.user_data.pop("del_state", None)
+        ads = context.user_data.get("ads") or []
+        if ads:
+            await q.edit_message_text(
+                "🗑 <b>Оберіть оголошення для видалення</b>",
+                reply_markup=build_del_kb(ads),
+                parse_mode="HTML",
+            )
+        else:
+            await q.edit_message_text("📭 У вас поки немає опублікованих оголошень.")
         return
-
-    if data.startswith("myad_delete_yes:"):
-        ad_id = data.split(":", 1)[1]
-        ads = get_user_ads(uid)
-        ad = next((a for a in ads if a.get("id") == ad_id), None)
-        if not ad:
-            await q.edit_message_text("❌ Оголошення не знайдено.")
-            return
-        try:
-            for message_id in ad.get("message_ids") or [ad["message_id"]]:
-                await context.bot.delete_message(chat_id=ad["chat_id"], message_id=message_id)
-            ADS_DB[str(uid)] = [a for a in ads if a.get("id") != ad_id]
-            save_ads_db()
-            await q.edit_message_text("✅ Оголошення видалено.", reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("📋 Мої оголошення", callback_data="my_ads")]]))
-        except Exception as e:
-            logger.exception("AD DELETE ERROR: %s", e)
-            await q.edit_message_text("⚠️ Не вдалося видалити оголошення. Можливо, воно вже видалене або бот не має прав.")
-        return
-
-    # Сумісність зі старими кнопками видалення в уже опублікованих чернетках.
-    if data == "del":
-        await show_my_ads(q.message, uid)
-        return
-
 
 
 def main():
@@ -1688,8 +1289,6 @@ def main():
     async def on_startup(app):
         global BOT_USERNAME, BOT_USER_ID
         load_map()
-        load_posted_offers()
-        load_ads_db()
         me = await app.bot.get_me()
         BOT_USERNAME = me.username
         BOT_USER_ID = me.id
@@ -1702,9 +1301,6 @@ def main():
     app.add_handler(CommandHandler("set_admin", cmd_set_admin))
     app.add_handler(CommandHandler("stat", cmd_stat))
     app.add_handler(CommandHandler("offer", cmd_offer))
-    app.add_handler(CommandHandler("postoffers", cmd_postoffers))
-    app.add_handler(CommandHandler("checkchat", cmd_checkchat))
-    app.add_handler(CommandHandler("postall", cmd_postall))
     app.add_handler(CallbackQueryHandler(callbacks))
     app.add_handler(MessageHandler(filters.StatusUpdate.NEW_CHAT_MEMBERS, on_new_members))
     app.add_handler(MessageHandler(filters.ChatType.PRIVATE & filters.PHOTO, priv_photo))
