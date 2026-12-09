@@ -709,6 +709,39 @@ async def cmd_stat(update: Update, context: ContextTypes.DEFAULT_TYPE):
     await msg.reply_text("📊 Статистика оголошень.\nОберіть період:", reply_markup=stat_buttons())
 
 
+async def cmd_offer(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    msg = update.effective_message
+    chat = update.effective_chat
+    if chat.type != "private" or not msg.from_user:
+        return
+    user_id = msg.from_user.id
+    admin_id = get_admin()
+    if admin_id and user_id != admin_id:
+        await msg.reply_text("❌ Немає доступу.")
+        return
+    args = context.args or []
+    if len(args) != 2 or not args[0].isdigit() or not args[1].isdigit():
+        await msg.reply_text("Використання: /offer <chat_id> <thread_id>\nПриклад: /offer -1001234567890 27")
+        return
+    chat_id = int(args[0])
+    thread_id = int(args[1])
+    if not THREAD_TO_CATEGORY.get(thread_id):
+        await msg.reply_text("❌ Гілка не знайдена.")
+        return
+    sent = await context.bot.send_message(
+        chat_id=chat_id,
+        text="🤖 Хочете продати товар?",
+        reply_markup=InlineKeyboardMarkup([
+            [InlineKeyboardButton("➕ Створити оголошення", url=f"https://t.me/{BOT_USERNAME}?start={chat_id}_{thread_id}")],
+            [InlineKeyboardButton("🗑 Видалити оголошення", callback_data="del")],
+        ]),
+        message_thread_id=thread_id,
+    )
+    context.user_data["_button_msg_id"] = sent.message_id
+    context.user_data["_button_chat_id"] = chat_id
+    await msg.reply_text(f"✅ Повідомлення з кнопкою опубліковано у гілку {thread_id} групи {chat_id}.")
+
+
 async def on_new_members(update: Update, context: ContextTypes.DEFAULT_TYPE):
     msg = update.effective_message
     chat = update.effective_chat
@@ -809,41 +842,15 @@ async def on_group_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if msg.from_user and msg.from_user.id == BOT_USER_ID:
         return
 
-    link = f"https://t.me/{BOT_USERNAME}?start={chat.id}_{thread_id}"
-
-    try:
-        await context.bot.delete_message(chat_id=chat.id, message_id=msg.message_id)
-    except Exception as e:
-        logger.warning("Could not delete user message: %s", e)
-
-    sent = await msg.chat.send_message(
-        "🤖 Хочете продати товар?",
-        reply_markup=InlineKeyboardMarkup([
-            [InlineKeyboardButton("➕ Створити оголошення", url=link)],
-            [InlineKeyboardButton("🗑 Видалити оголошення", callback_data="del")],
-        ]),
-        message_thread_id=thread_id,
-    )
-    state = get_user_state(context)
-    state["_button_msg_id"] = sent.message_id
-    state["_button_chat_id"] = chat.id
-    set_user_state(context, state)
-
-    async def auto_delete():
-        await asyncio.sleep(10)
-        try:
-            await context.bot.delete_message(chat_id=chat.id, message_id=sent.message_id)
-        except Exception:
-            pass
-
-    asyncio.create_task(auto_delete())
+    # Готові кнопки в гілку додає адмін через /offer — тут не тримаємо тригер за написанням
+    # (клік по кнопці вже керує процесом через deep link → бот → draft → publish)
 
 
 async def priv_photo(update: Update, context: ContextTypes.DEFAULT_TYPE):
     msg = update.effective_message
     chat = update.effective_chat
     user = msg.from_user
-    if chat.type != "private" or not user:
+    if not user:
         return
 
     state = get_user_state(context)
@@ -888,7 +895,7 @@ async def priv_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
     msg = update.effective_message
     chat = update.effective_chat
     user = msg.from_user
-    if chat.type != "private" or not user:
+    if not user:
         return
 
     text = msg.text.strip()
@@ -1099,7 +1106,6 @@ async def callbacks(update: Update, context: ContextTypes.DEFAULT_TYPE):
             return
 
         try:
-            sent_msg = None
             if photos:
                 if len(photos) == 1:
                     sent_msg = await context.bot.send_photo(
@@ -1140,6 +1146,17 @@ async def callbacks(update: Update, context: ContextTypes.DEFAULT_TYPE):
             "ts": datetime.now().isoformat(timespec="seconds"),
             "category": category,
         })
+
+        user_msg_id = state.get("_user_msg_id")
+        if user_msg_id:
+            try:
+                await context.bot.delete_message(
+                    chat_id=chat_id,
+                    message_id=user_msg_id,
+                    message_thread_id=thread_id,
+                )
+            except Exception as e:
+                logger.warning("AD USER MSG DELETE ERROR: %s", e)
 
         await q.edit_message_text(
             "✅ Оголошення опубліковано!",
@@ -1283,6 +1300,7 @@ def main():
     app.add_handler(CommandHandler("map", cmd_map))
     app.add_handler(CommandHandler("set_admin", cmd_set_admin))
     app.add_handler(CommandHandler("stat", cmd_stat))
+    app.add_handler(CommandHandler("offer", cmd_offer))
     app.add_handler(CallbackQueryHandler(callbacks))
     app.add_handler(MessageHandler(filters.StatusUpdate.NEW_CHAT_MEMBERS, on_new_members))
     app.add_handler(MessageHandler(filters.ChatType.PRIVATE & filters.PHOTO, priv_photo))
