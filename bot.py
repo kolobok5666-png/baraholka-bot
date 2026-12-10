@@ -1,6 +1,7 @@
 import os
 import re
 import json
+import time
 import asyncio
 import logging
 from datetime import datetime, timedelta
@@ -515,7 +516,7 @@ async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 await msg.reply_text("❌ Помилка посилання.")
                 return
 
-            category = THREAD_TO_CATEGORY.get(thread_id)
+            category = await resolve_category(context, group_chat_id, thread_id)
             if not category:
                 await msg.reply_text("❌ Гілка не знайдена.")
                 return
@@ -655,7 +656,7 @@ def build_stat_text(start_dt, end_dt):
         "",
     ]
     for i, (uid, u) in enumerate(sorted(users.items(), key=lambda x: -x[1]["count"]), 1):
-        who = f"@{u['username']}" if u["username"] else (u["name"] or f"id{uid}")
+        who = f"@{u['username']}" if u['username'] else (u["name"] or f"id{uid}")
         lines.append(f"{i}) {who}")
         lines.append(f"   🗂 Оголошень: {u['count']}")
         dates = ", ".join(f"{d} ({n})" for d, n in sorted(u["dates"].items()))
@@ -709,6 +710,40 @@ async def cmd_stat(update: Update, context: ContextTypes.DEFAULT_TYPE):
     await msg.reply_text("📊 Статистика оголошень.\nОберіть період:", reply_markup=stat_buttons())
 
 
+async def cmd_offer(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    msg = update.effective_message
+    chat = update.effective_chat
+    if chat.type != "private" or not msg.from_user:
+        return
+    user_id = msg.from_user.id
+    admin_id = get_admin()
+    if admin_id and user_id != admin_id:
+        await msg.reply_text("❌ Немає доступу.")
+        return
+    args = context.args or []
+    if len(args) != 2 or not str(args[0]).lstrip("-").isdigit() or not str(args[1]).lstrip("-").isdigit():
+        await msg.reply_text("Використання: /offer <chat_id> <thread_id>\nПриклад: /offer -1001234567890 27")
+        return
+    chat_id = int(args[0])
+    thread_id = int(args[1])
+    category = await resolve_category(context, chat_id, thread_id)
+    if not category:
+        await msg.reply_text("❌ Гілка не знайдена.")
+        return
+    sent = await context.bot.send_message(
+        chat_id=chat_id,
+        text="🤖 Хочете продати товар?",
+        reply_markup=InlineKeyboardMarkup([
+            [InlineKeyboardButton("➕ Створити оголошення", url=f"https://t.me/{BOT_USERNAME}?start={chat_id}_{thread_id}")],
+            [InlineKeyboardButton("🗑 Видалити оголошення", callback_data="del")],
+        ]),
+        message_thread_id=thread_id,
+    )
+    context.user_data["_button_msg_id"] = sent.message_id
+    context.user_data["_button_chat_id"] = chat_id
+    await msg.reply_text(f"✅ Повідомлення з кнопкою опубліковано у гілку {thread_id} групи {chat_id}.")
+
+
 async def on_new_members(update: Update, context: ContextTypes.DEFAULT_TYPE):
     msg = update.effective_message
     chat = update.effective_chat
@@ -748,7 +783,7 @@ async def cmd_map(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await msg.reply_text("❌ Немає доступу.")
         return
     parts = (context.args or [])
-    if len(parts) == 2 and parts[0].isdigit() and parts[1] in CATEGORY_LABELS:
+    if len(parts) == 2 and str(parts[0]).lstrip("-").isdigit() and parts[1] in CATEGORY_LABELS:
         THREAD_TO_CATEGORY[int(parts[0])] = parts[1]
         save_map()
         await msg.reply_text(
@@ -788,6 +823,29 @@ def topic_name_to_category(name):
     return None
 
 
+async def resolve_category(context, chat_id, thread_id):
+    """Шукає категорію гілки: спочатку в мапі, потім за назвою теми."""
+    category = THREAD_TO_CATEGORY.get(thread_id)
+    if category:
+        return category
+    try:
+        topic = await context.bot.get_forum_topic(chat_id, thread_id)
+        category = topic_name_to_category(topic.name) if topic else None
+    except Exception as e:
+        logger.warning("Topic resolve error chat=%s thread=%s: %s", chat_id, thread_id, e)
+        return None
+    if category:
+        THREAD_TO_CATEGORY[thread_id] = category
+        save_map()
+        logger.info("Auto-mapped thread=%s -> %s", thread_id, category)
+    return category
+
+
+# Антиспам для кнопки «Створити оголошення» в гілках:
+# одне повідомлення-кнопка на гілку за цей інтервал (секунди)
+PROMPT_COOLDOWN_SECONDS = 120
+
+
 async def on_group_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
     msg = update.effective_message
     chat = update.effective_chat
@@ -809,12 +867,30 @@ async def on_group_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if msg.from_user and msg.from_user.id == BOT_USER_ID:
         return
 
-    link = f"https://t.me/{BOT_USERNAME}?start={chat.id}_{thread_id}"
-
+    # Прибираємо повідомлення користувача, як і раніше
     try:
         await context.bot.delete_message(chat_id=chat.id, message_id=msg.message_id)
     except Exception as e:
         logger.warning("Could not delete user message: %s", e)
+
+    # Антидубль: альбом (5 фото = 5 окремих повідомлень) і серія повідомлень
+    # підряд дають лише ОДНЕ повідомлення-кнопку на гілку.
+    key = (chat.id, thread_id)
+    now_ts = time.monotonic()
+    prompts = context.bot_data.setdefault("topic_prompts", {})
+    last = prompts.get(key)
+    if last and now_ts - last.get("ts", 0) < PROMPT_COOLDOWN_SECONDS:
+        return
+
+    link = f"https://t.me/{BOT_USERNAME}?start={chat.id}_{thread_id}"
+
+    # Видаляємо попередню кнопку, щоб у гілці не накопичувались повідомлення
+    prev_msg_id = last.get("msg_id") if last else None
+    if prev_msg_id:
+        try:
+            await context.bot.delete_message(chat_id=chat.id, message_id=prev_msg_id)
+        except Exception as e:
+            logger.warning("Could not delete previous prompt: %s", e)
 
     sent = await msg.chat.send_message(
         "🤖 Хочете продати товар?",
@@ -823,27 +899,21 @@ async def on_group_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
             [InlineKeyboardButton("🗑 Видалити оголошення", callback_data="del")],
         ]),
         message_thread_id=thread_id,
+        disable_notification=True,  # без звуку та спливу в усіх учасників
     )
+    prompts[key] = {"msg_id": sent.message_id, "ts": now_ts}
+
     state = get_user_state(context)
     state["_button_msg_id"] = sent.message_id
     state["_button_chat_id"] = chat.id
     set_user_state(context, state)
-
-    async def auto_delete():
-        await asyncio.sleep(10)
-        try:
-            await context.bot.delete_message(chat_id=chat.id, message_id=sent.message_id)
-        except Exception:
-            pass
-
-    asyncio.create_task(auto_delete())
 
 
 async def priv_photo(update: Update, context: ContextTypes.DEFAULT_TYPE):
     msg = update.effective_message
     chat = update.effective_chat
     user = msg.from_user
-    if chat.type != "private" or not user:
+    if not user:
         return
 
     state = get_user_state(context)
@@ -888,7 +958,7 @@ async def priv_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
     msg = update.effective_message
     chat = update.effective_chat
     user = msg.from_user
-    if chat.type != "private" or not user:
+    if not user:
         return
 
     text = msg.text.strip()
@@ -1099,7 +1169,6 @@ async def callbacks(update: Update, context: ContextTypes.DEFAULT_TYPE):
             return
 
         try:
-            sent_msg = None
             if photos:
                 if len(photos) == 1:
                     sent_msg = await context.bot.send_photo(
@@ -1141,6 +1210,17 @@ async def callbacks(update: Update, context: ContextTypes.DEFAULT_TYPE):
             "category": category,
         })
 
+        user_msg_id = state.get("_user_msg_id")
+        if user_msg_id:
+            try:
+                await context.bot.delete_message(
+                    chat_id=chat_id,
+                    message_id=user_msg_id,
+                    message_thread_id=thread_id,
+                )
+            except Exception as e:
+                logger.warning("AD USER MSG DELETE ERROR: %s", e)
+
         await q.edit_message_text(
             "✅ Оголошення опубліковано!",
             reply_markup=InlineKeyboardMarkup([
@@ -1156,13 +1236,14 @@ async def callbacks(update: Update, context: ContextTypes.DEFAULT_TYPE):
             category,
         )
 
-        button_msg_id = state.get("_button_msg_id")
-        button_chat_id = state.get("_button_chat_id")
-        if button_msg_id and button_chat_id:
+        # Після публікації прибираємо кнопку-запрошення з гілки (якщо вона там ще є)
+        prompts = context.bot_data.get("topic_prompts", {})
+        topic_prompt = prompts.pop((chat_id, thread_id), None)
+        if topic_prompt and topic_prompt.get("msg_id"):
             try:
-                await context.bot.delete_message(chat_id=button_chat_id, message_id=button_msg_id)
+                await context.bot.delete_message(chat_id=chat_id, message_id=topic_prompt["msg_id"])
             except Exception as e:
-                logger.warning("Could not delete button message: %s", e)
+                logger.warning("Could not delete topic prompt: %s", e)
 
         set_user_state(context, {"phase": "idle", "data": {}, "photos": []})
         logger.info("PUBLISHED: user=%s → chat=%s thread=%s", uid, chat_id, thread_id)
@@ -1283,6 +1364,7 @@ def main():
     app.add_handler(CommandHandler("map", cmd_map))
     app.add_handler(CommandHandler("set_admin", cmd_set_admin))
     app.add_handler(CommandHandler("stat", cmd_stat))
+    app.add_handler(CommandHandler("offer", cmd_offer))
     app.add_handler(CallbackQueryHandler(callbacks))
     app.add_handler(MessageHandler(filters.StatusUpdate.NEW_CHAT_MEMBERS, on_new_members))
     app.add_handler(MessageHandler(filters.ChatType.PRIVATE & filters.PHOTO, priv_photo))
