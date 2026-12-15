@@ -109,11 +109,14 @@ PROMPT_COOLDOWN = int(os.getenv("PROMPT_COOLDOWN", "120") or 120)
 
 MAX_PHOTOS = int(os.getenv("MAX_PHOTOS", "10") or 10)
 AD_TTL_DAYS = int(os.getenv("AD_TTL_DAYS", "30") or 30)
+# Максимум оголошень від одного користувача в одній гілці за добу.
+MAX_ADS_PER_THREAD_PER_DAY = int(os.getenv("MAX_ADS_PER_THREAD_PER_DAY", "5") or 5)
+PUBLISH_COOLDOWN_SECONDS = int(os.getenv("PUBLISH_COOLDOWN_SECONDS", "60") or 60)
 
 # Тестовий режим: адмін також бачить підказку, щоб перевіряти механізми.
 TEST_MODE = os.getenv("TEST_MODE", "1") == "1"
 
-CODE_VERSION = "v3-main-2"
+CODE_VERSION = "v3-main-3"
 
 
 # ===========================================================================
@@ -1114,6 +1117,32 @@ async def get_user_ads(user_id: int, limit: int = 100):
             (user_id, now(), limit),
         )
         return await cur.fetchall()
+
+
+async def count_user_ads_in_thread_today(user_id: int, chat_id: int, thread_id: int) -> int:
+    day_start = datetime.now().replace(hour=0, minute=0, second=0, microsecond=0).isoformat(timespec="seconds")
+    async with _connect() as conn:
+        cur = await conn.execute(
+            "SELECT COUNT(*) AS c FROM ads "
+            "WHERE user_id=? AND chat_id=? AND thread_id=? AND status='active' "
+            "AND published_at IS NOT NULL AND published_at >= ?",
+            (user_id, chat_id, thread_id, day_start),
+        )
+        row = await cur.fetchone()
+        return int(row["c"] if row else 0)
+
+
+async def get_last_user_publish_time(user_id: int):
+    async with _connect() as conn:
+        cur = await conn.execute(
+            "SELECT published_at FROM ads WHERE user_id=? AND published_at IS NOT NULL "
+            "ORDER BY published_at DESC LIMIT 1",
+            (user_id,),
+        )
+        row = await cur.fetchone()
+        if not row or not row["published_at"]:
+            return None
+        return _parse_dt(row["published_at"])
 
 
 async def get_user_auction_ads(user_id: int, limit: int = 100):
@@ -3559,6 +3588,36 @@ async def publish_ad(q: CallbackQuery, state: FSMContext, bot: Bot):
             )
             return
 
+    # Ліміт: не більше N оголошень на день в одній гілці.
+    posted_today = await count_user_ads_in_thread_today(q.from_user.id, chat.id, int(thread_id))
+    if posted_today >= MAX_ADS_PER_THREAD_PER_DAY:
+        await q.message.answer(
+            "⚠️ <b>Ліміт на сьогодні вичерпано</b>\n\n"
+            f"В одній гілці можна опублікувати не більше <b>{MAX_ADS_PER_THREAD_PER_DAY}</b> оголошень на день.\n"
+            f"Сьогодні ви вже опублікували: <b>{posted_today}</b>.\n\n"
+            "Спробуйте завтра або опублікуйте в іншій відповідній гілці."
+        )
+        return
+
+    # Антиспам пауза між публікаціями.
+    last_pub = await get_last_user_publish_time(q.from_user.id)
+    if last_pub:
+        passed = (datetime.now() - last_pub).total_seconds()
+        if passed < PUBLISH_COOLDOWN_SECONDS:
+            wait_left = int(PUBLISH_COOLDOWN_SECONDS - passed)
+            mins = wait_left // 60
+            secs = wait_left % 60
+            if mins > 0:
+                wait_text = f"{mins} хв {secs} с"
+            else:
+                wait_text = f"{secs} с"
+            await q.message.answer(
+                "⏳ <b>Зачекайте трохи перед наступною публікацією</b>\n\n"
+                f"Щоб не було спаму, між оголошеннями є пауза {PUBLISH_COOLDOWN_SECONDS} сек.\n"
+                f"Спробуйте знову через: <b>{wait_text}</b>."
+            )
+            return
+
     ad_id = await create_ad(data)
 
     try:
@@ -3594,7 +3653,8 @@ async def publish_ad(q: CallbackQuery, state: FSMContext, bot: Bot):
     await q.message.answer(
         f"✅ <b>Оголошення опубліковано!</b>\n\n"
         f"Категорія: {CATEGORY_TITLE.get(cat, cat)}\n"
-        f"<a href=\"{link}\">Відкрити в групі</a>",
+        f"<a href=\"{link}\">Відкрити в групі</a>\n\n"
+        f"Ліміт: до {MAX_ADS_PER_THREAD_PER_DAY} оголошень на день в одній гілці.",
         reply_markup=main_menu(),
         disable_web_page_preview=True,
     )
@@ -4121,6 +4181,7 @@ async def moderate_group(message: Message, bot: Bot):
     key = (chat.id, thread_id)
     last = prompts.get(key)
     if last and now_ts - last["ts"] < PROMPT_COOLDOWN:
+        # Підказка вже недавно була — не спамимо.
         return
 
     if last:
