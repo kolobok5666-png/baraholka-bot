@@ -66,7 +66,9 @@ if not ADMIN_ID:
     ADMIN_ID = HARDCODED_ADMIN_ID
 
 # ID групи: число -100... або @username.
-HARDCODED_GROUP_CHAT_ID = "-1004313108753"  # тестова група «Baraholka TEST»
+# Для основної групи краще задати GROUP_CHAT_ID у Railway (Variables).
+# Якщо хочете вписати прямо в код — вставте ID між лапками, напр. "-1001234567890".
+HARDCODED_GROUP_CHAT_ID = "-1004313637459"  # основна група
 
 _group_raw = (
     os.getenv("GROUP_CHAT_ID")
