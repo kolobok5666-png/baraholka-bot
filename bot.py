@@ -96,8 +96,8 @@ HARDCODED_TOPICS: dict[int, str] = {
     7: "спорт",
     6: "обмін",
     4: "куплю",
-    # Якщо в основній групі є окрема гілка "Аукціон" або "Правила/Спілкування" з іншим ID,
-    # додайте її тут (або напишіть /scan і повідомте ID).
+    5: "аукціон",
+    # Правила/Спілкування — службові гілки, не закриваємо.
 }
 
 # SQLite. На Railway з Volume база автоматично ляже в /data.
@@ -113,7 +113,7 @@ AD_TTL_DAYS = int(os.getenv("AD_TTL_DAYS", "30") or 30)
 # Тестовий режим: адмін також бачить підказку, щоб перевіряти механізми.
 TEST_MODE = os.getenv("TEST_MODE", "1") == "1"
 
-CODE_VERSION = "v3-main-1"
+CODE_VERSION = "v3-main-2"
 
 
 # ===========================================================================
@@ -213,29 +213,30 @@ def is_ignored_topic(name: str) -> bool:
 
 
 def available_categories(topic_map=None):
-    """Категорії, для яких у групі реально є гілка.
+    """Категорії для меню створення оголошення.
 
-    Службові гілки («правила», загальний чат) у кнопки не потрапляють.
-    Якщо мапа порожня — показуємо всі категорії довідника.
+    Показує всі відомі категорії (крім службових), щоб можна було
+    створити оголошення навіть якщо гілку ще не прив'язали вручну.
     """
+    ignored = {"правила", "спілкування", "чат", "загальне", "general"}
+    result = []
+    seen = set()
+    for cat in CATEGORIES:
+        key = (cat.get("key") or "").strip().lower()
+        if not key or key in ignored or key in seen:
+            continue
+        seen.add(key)
+        result.append(cat)
+
+    # Додаємо також категорії з мапи (якщо є нестандартні).
     if topic_map is None:
         topic_map = HARDCODED_TOPICS
-
-    keys: list[str] = []
     for raw in (topic_map or {}).values():
         key = (raw or "").strip().lower()
-        if not key or is_ignored_topic(key):
+        if not key or key in ignored or key in seen:
             continue
-        if key not in keys:
-            keys.append(key)
-
-    if not keys:
-        return list(CATEGORIES)
-
-    result = [cat for cat in CATEGORIES if cat["key"] in keys]
-    for key in keys:
-        if not any(cat["key"] == key for cat in result):
-            result.append({"key": key, "title": key.capitalize(), "subs": []})
+        seen.add(key)
+        result.append({"key": key, "title": key.capitalize(), "subs": []})
     return result
 
 
