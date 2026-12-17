@@ -116,7 +116,7 @@ PUBLISH_COOLDOWN_SECONDS = int(os.getenv("PUBLISH_COOLDOWN_SECONDS", "60") or 60
 # Тестовий режим: адмін також бачить підказку, щоб перевіряти механізми.
 TEST_MODE = os.getenv("TEST_MODE", "1") == "1"
 
-CODE_VERSION = "v3-main-3"
+CODE_VERSION = "v3-main-4"
 
 
 # ===========================================================================
@@ -3550,114 +3550,135 @@ async def _send_ad_post(bot: Bot, chat_id: int, thread_id: int, data: dict,
 
 @router.callback_query(F.data == "preview:publish")
 async def publish_ad(q: CallbackQuery, state: FSMContext, bot: Bot):
-    await q.answer()
+    # Захист від подвійного/потрійного натискання кнопки "Опублікувати".
+    user_id = q.from_user.id
+    if user_id in _publishing_users:
+        await q.answer("⏳ Оголошення вже публікується, зачекайте кілька секунд…", show_alert=True)
+        return
+
     data = await state.get_data()
     if not data.get("title") or not data.get("city"):
+        await q.answer()
         await q.message.answer("Не вистачає даних. Заповніть оголошення ще раз.")
         return
 
     cat = data.get("category_key")
     chat_ref = data.get("chat_id") or GROUP_CHAT_ID
     if not chat_ref:
+        await q.answer()
         await q.message.answer(
             "❌ Не налаштована група для публікації (GROUP_CHAT_ID)."
         )
         return
 
+    _publishing_users.add(user_id)
     try:
-        chat = await bot.get_chat(chat_ref)
-    except Exception as e:
-        logger.warning("get_chat failed: %s", e)
-        await q.message.answer("❌ Не можу знайти групу для публікації.")
-        return
-
-    thread_id = data.get("thread_id")
-    if not thread_id:
-        topic = await find_topic_for_category(chat.id, cat)
-        if topic:
-            thread_id = topic["thread_id"]
-        else:
-            for hard_thread_id, hard_cat in (HARDCODED_TOPICS or {}).items():
-                if str(hard_cat).lower() == str(cat).lower():
-                    thread_id = int(hard_thread_id)
-                    break
-        if not thread_id:
-            await q.message.answer(
-                "❌ Для цієї категорії не знайдено тему в групі.\n"
-                "Адміністратор має налаштувати гілки: /scan → підказка."
-            )
-            return
-
-    # Ліміт: не більше N оголошень на день в одній гілці.
-    posted_today = await count_user_ads_in_thread_today(q.from_user.id, chat.id, int(thread_id))
-    if posted_today >= MAX_ADS_PER_THREAD_PER_DAY:
-        await q.message.answer(
-            "⚠️ <b>Ліміт на сьогодні вичерпано</b>\n\n"
-            f"В одній гілці можна опублікувати не більше <b>{MAX_ADS_PER_THREAD_PER_DAY}</b> оголошень на день.\n"
-            f"Сьогодні ви вже опублікували: <b>{posted_today}</b>.\n\n"
-            "Спробуйте завтра або опублікуйте в іншій відповідній гілці."
-        )
-        return
-
-    # Антиспам пауза між публікаціями.
-    last_pub = await get_last_user_publish_time(q.from_user.id)
-    if last_pub:
-        passed = (datetime.now() - last_pub).total_seconds()
-        if passed < PUBLISH_COOLDOWN_SECONDS:
-            wait_left = int(PUBLISH_COOLDOWN_SECONDS - passed)
-            mins = wait_left // 60
-            secs = wait_left % 60
-            if mins > 0:
-                wait_text = f"{mins} хв {secs} с"
-            else:
-                wait_text = f"{secs} с"
-            await q.message.answer(
-                "⏳ <b>Зачекайте трохи перед наступною публікацією</b>\n\n"
-                f"Щоб не було спаму, між оголошеннями є пауза {PUBLISH_COOLDOWN_SECONDS} сек.\n"
-                f"Спробуйте знову через: <b>{wait_text}</b>."
-            )
-            return
-
-    ad_id = await create_ad(data)
-
-    try:
-        message_ids = await _send_ad_post(
-            bot, chat.id, thread_id, data, ad_id
-        )
-    except Exception as e:
-        logger.exception("publish failed: %s", e)
-        await delete_ad(ad_id)
-        await q.message.answer(
-            "❌ Не вдалося опублікувати. Перевірте, що бот адмін групи "
-            "і має право писати в цю тему."
-        )
-        return
-
-    await mark_ad_published(ad_id, chat.id, thread_id, message_ids)
-
-    try:
-        await _notify_subscribers(bot, ad_id, data, chat, message_ids)
-    except Exception as e:
-        logger.warning("notify subscribers failed: %s", e)
-
-    prompt = prompts.pop((chat.id, thread_id), None)
-    if prompt:
+        await q.answer("Публікую…")
+        # Прибираємо кнопки з попереднього перегляду, щоб не було повторного кліку.
         try:
-            await bot.delete_message(chat.id, prompt["message_id"])
+            await q.message.edit_reply_markup(reply_markup=None)
         except Exception:
             pass
 
-    link = _ad_link(chat, message_ids[0])
-    await state.clear()
-    await delete_draft(q.from_user.id)
-    await q.message.answer(
-        f"✅ <b>Оголошення опубліковано!</b>\n\n"
-        f"Категорія: {CATEGORY_TITLE.get(cat, cat)}\n"
-        f"<a href=\"{link}\">Відкрити в групі</a>\n\n"
-        f"Ліміт: до {MAX_ADS_PER_THREAD_PER_DAY} оголошень на день в одній гілці.",
-        reply_markup=main_menu(),
-        disable_web_page_preview=True,
-    )
+        try:
+            chat = await bot.get_chat(chat_ref)
+        except Exception as e:
+            logger.warning("get_chat failed: %s", e)
+            await q.message.answer("❌ Не можу знайти групу для публікації.")
+            return
+
+        thread_id = data.get("thread_id")
+        if not thread_id:
+            topic = await find_topic_for_category(chat.id, cat)
+            if topic:
+                thread_id = topic["thread_id"]
+            else:
+                for hard_thread_id, hard_cat in (HARDCODED_TOPICS or {}).items():
+                    if str(hard_cat).lower() == str(cat).lower():
+                        thread_id = int(hard_thread_id)
+                        break
+            if not thread_id:
+                await q.message.answer(
+                    "❌ Для цієї категорії не знайдено тему в групі.\n"
+                    "Адміністратор має налаштувати гілки: /scan → підказка."
+                )
+                return
+
+        # Ліміт: не більше N оголошень на день в одній гілці.
+        posted_today = await count_user_ads_in_thread_today(q.from_user.id, chat.id, int(thread_id))
+        if posted_today >= MAX_ADS_PER_THREAD_PER_DAY:
+            await q.message.answer(
+                "⚠️ <b>Ліміт на сьогодні вичерпано</b>\n\n"
+                f"В одній гілці можна опублікувати не більше <b>{MAX_ADS_PER_THREAD_PER_DAY}</b> оголошень на день.\n"
+                f"Сьогодні ви вже опублікували: <b>{posted_today}</b>.\n\n"
+                "Спробуйте завтра або опублікуйте в іншій відповідній гілці.",
+                reply_markup=main_menu(),
+            )
+            return
+
+        # Антиспам пауза між публікаціями.
+        last_pub = await get_last_user_publish_time(q.from_user.id)
+        if last_pub:
+            passed = (datetime.now() - last_pub).total_seconds()
+            if passed < PUBLISH_COOLDOWN_SECONDS:
+                wait_left = int(PUBLISH_COOLDOWN_SECONDS - passed)
+                mins = wait_left // 60
+                secs = wait_left % 60
+                if mins > 0:
+                    wait_text = f"{mins} хв {secs} с"
+                else:
+                    wait_text = f"{secs} с"
+                await q.message.answer(
+                    "⏳ <b>Зачекайте трохи перед наступною публікацією</b>\n\n"
+                    f"Щоб не було спаму, між оголошеннями є пауза {PUBLISH_COOLDOWN_SECONDS} сек.\n"
+                    f"Спробуйте знову через: <b>{wait_text}</b>.",
+                    reply_markup=main_menu(),
+                )
+                return
+
+        ad_id = await create_ad(data)
+
+        try:
+            message_ids = await _send_ad_post(
+                bot, chat.id, thread_id, data, ad_id
+            )
+        except Exception as e:
+            logger.exception("publish failed: %s", e)
+            await delete_ad(ad_id)
+            await q.message.answer(
+                "❌ Не вдалося опублікувати. Перевірте, що бот адмін групи "
+                "і має право писати в цю тему.",
+                reply_markup=main_menu(),
+            )
+            return
+
+        await mark_ad_published(ad_id, chat.id, thread_id, message_ids)
+
+        try:
+            await _notify_subscribers(bot, ad_id, data, chat, message_ids)
+        except Exception as e:
+            logger.warning("notify subscribers failed: %s", e)
+
+        prompt = prompts.pop((chat.id, thread_id), None)
+        if prompt:
+            try:
+                await bot.delete_message(chat.id, prompt["message_id"])
+            except Exception:
+                pass
+
+        link = _ad_link(chat, message_ids[0])
+        await state.clear()
+        await delete_draft(q.from_user.id)
+        await q.message.answer(
+            f"✅ <b>Оголошення опубліковано!</b>\n\n"
+            f"Категорія: {CATEGORY_TITLE.get(cat, cat)}\n"
+            f"<a href=\"{link}\">Відкрити в групі</a>\n\n"
+            f"Ліміт: до {MAX_ADS_PER_THREAD_PER_DAY} оголошень на день в одній гілці.",
+            reply_markup=main_menu(),
+            disable_web_page_preview=True,
+        )
+    finally:
+        _publishing_users.discard(user_id)
 
 
 # ===========================================================================
@@ -3672,6 +3693,8 @@ IGNORED_TOPIC_CATEGORIES = {
 
 # Групи, яким уже показали chat_id під час налаштування (щоб не спамити).
 _setup_notified: set[int] = set()
+# Захист від подвійного натискання "Опублікувати".
+_publishing_users: set[int] = set()
 
 
 async def _save_topic(chat_id: int, thread_id: int, name: str = "",
